@@ -1,7 +1,7 @@
 {
   "name": "dsh-valley-gate",
-  "version": "0.1.0",
-  "description": "DSH 输入栏的谷时开关：开启后，峰时发送的纯文本消息先进入持久队列，到北京时间谷时才交给会话执行。",
+  "version": "0.2.0",
+  "description": "DSH 输入栏的谷时开关：开启后纯文本进入持久队列，按会话串行执行——峰时等到下一个谷时，谷时也等上一条真正结束后再自动发送下一条。",
   "type": "module",
   "main": "./lib/host.js",
   "exports": {

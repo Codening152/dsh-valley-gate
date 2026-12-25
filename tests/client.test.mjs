@@ -55,6 +55,7 @@ class SampleConversation {
 
 test('清单声明了宿主入口、网页入口和补丁', () => {
   assert.equal(manifest.name, 'dsh-valley-gate')
+  assert.equal(manifest.version, '0.2.0')
   assert.equal(manifest.exports['.'], './lib/host.js')
   assert.equal(manifest.exports['./client'], './lib/client.js')
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
@@ -102,7 +103,7 @@ test('加载器工厂：声明插槽/会话服务，支持热卸载后重装', (
   assert.equal(conversation.sendSession, original)
 })
 
-test('开启且峰时：纯文本拦截为排队，不调用原发送、保留原文和模式', async () => {
+test('开启后纯文本一律交宿主排队（包括谷时）；不调用原发送、保留原文和模式', async () => {
   const requests = []
   const { exports, events } = loadClient(async (url, init) => {
     requests.push({ url, init })
@@ -133,8 +134,8 @@ test('开启且峰时：纯文本拦截为排队，不调用原发送、保留�
   assert.equal(conversation.sendSession, original)
 })
 
-test('关闭或正处谷时：宿主说放行，交还原方法，参数和 this 保持原样', async () => {
-  const responses = [{ ok: false, code: 'DISABLED' }, { ok: false, code: 'VALLEY_NOW' }]
+test('关闭时：宿主说放行，交还原方法，参数和 this 保持原样', async () => {
+  const responses = [{ ok: false, code: 'DISABLED' }]
   const { exports } = loadClient(async () => fakeResponse(responses.shift()))
   const conversation = new SampleConversation()
   const original = conversation.sendSession
@@ -142,17 +143,29 @@ test('关闭或正处谷时：宿主说放行，交还原方法，参数和 this
   const signal = new AbortController().signal
   const accept = () => {}
   const first = await conversation.sendSession({ sessionId: 's' }, '立即', [], 'queue', signal, accept)
-  const second = await conversation.sendSession({ sessionId: 's' }, '还是立即', [], 'steer', signal, accept)
   assert.equal(first.original, true)
-  assert.equal(second.original, true)
-  assert.equal(conversation.calls.length, 2)
+  assert.equal(conversation.calls.length, 1)
   assert.equal(conversation.calls[0].self, conversation)
   assert.equal(conversation.calls[0].args[1], '立即')
   assert.equal(conversation.calls[0].args[3], 'queue')
   assert.equal(conversation.calls[0].args[4], signal)
   assert.equal(conversation.calls[0].args[5], accept)
-  assert.equal(conversation.calls[1].args[3], 'steer')
   cleanup()
+})
+
+test('队列面板文案：谷时开启时区分正在执行与等待上一条，失败和发送中一目了然', () => {
+  const { exports } = loadClient()
+  const { dockMeta } = exports.__internals
+  const valleyBusy = { isValley: true, busy: true, now: 1000 }
+  const valleyIdle = { isValley: true, busy: false, now: 1000 }
+  const item = { status: 'pending', force: false, dueAt: 1000, lastError: null }
+  assert.equal(dockMeta(item, valleyBusy), '等待上一条完成，随后自动执行…')
+  assert.equal(dockMeta(item, valleyIdle), '谷时已到，即将执行…')
+  assert.equal(dockMeta({ ...item, force: true }, valleyBusy), '等待上一条完成，随后立即执行…')
+  assert.equal(dockMeta({ ...item, force: true }, valleyIdle), '即将立即执行…')
+  assert.equal(dockMeta(item, { isValley: false, busy: true, now: 1000 }), `等待谷时 ${exports.__internals.formatDue(1000, 1000)}`)
+  assert.equal(dockMeta({ ...item, status: 'sending' }, valleyBusy), '正在交给 DSH…')
+  assert.equal(dockMeta({ ...item, status: 'failed', lastError: '网络错误' }, valleyBusy), '投递失败：网络错误')
 })
 
 test('带附件、空白正文、已取消的信号都原样放行，不发排队请求', async () => {

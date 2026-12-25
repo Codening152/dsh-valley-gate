@@ -12,7 +12,7 @@ const AFTERNOON_PEAK = Date.parse('2026-12-23T14:30:00+08:00')
 const EVENING = Date.parse('2026-12-23T18:00:00+08:00')
 const QUIET = { log() {}, info() {}, warn() {}, error() {} }
 
-function fixture(t, initialNow = PEAK, prompt) {
+function fixture(t, initialNow = PEAK, prompt, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'valley-gate-test-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const clock = { now: initialNow }
@@ -24,6 +24,7 @@ function fixture(t, initialNow = PEAK, prompt) {
     now: () => clock.now,
     logger: QUIET,
     prompt: promptMock,
+    isBusy: options.isBusy,
     newId: () => `test-${++nextId}`,
   })
   return { dir, clock, make, prompt: promptMock }
@@ -214,16 +215,30 @@ test('取消会从内存和磁盘移除，之后 pump 不会投递', async (t) =
   assert.throws(() => gate.cancel('s1', id), (error) => error.code === 'NOT_FOUND' && error.status === 404)
 })
 
-test('谷时入队直接放行；错过谷时窗口则顺延到下一谷时', async (t) => {
+test('谷时也要进插件队列，再由 pump 立即投递首条', async (t) => {
   const calls = []
   const f = fixture(t, EVENING, async (request) => { calls.push(request); return { accepted: true } })
   const gate = f.make()
   t.after(() => gate.dispose())
   gate.toggle('s1', true)
-  assert.deepEqual(gate.enqueue({ sessionId: 's1', text: '现在就办' }), { ok: false, code: 'VALLEY_NOW' })
+  const queued = gate.enqueue({ sessionId: 's1', text: '现在就办' })
+  assert.equal(queued.ok, true)
+  assert.equal(queued.dueAt, EVENING)
+  assert.equal(calls.length, 0, '仅入队时不应绕过插件直接交给会话')
+  assert.equal(gate.state('s1').queue.length, 1)
+  await gate.pump()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].content[0].text, '现在就办')
   assert.equal(gate.state('s1').queue.length, 0)
+})
 
-  f.clock.now = PEAK
+test('错过谷时窗口的普通消息顺延到下一谷时', async (t) => {
+  const calls = []
+  const f = fixture(t, PEAK, async (request) => { calls.push(request); return { accepted: true } })
+  const gate = f.make()
+  t.after(() => gate.dispose())
+  gate.toggle('s1', true)
+
   gate.enqueue({ sessionId: 's1', text: '睡过头了' })
   f.clock.now = AFTERNOON_PEAK
   await gate.pump()
@@ -233,6 +248,125 @@ test('谷时入队直接放行；错过谷时窗口则顺延到下一谷时', as
   await gate.pump()
   assert.equal(calls.length, 1)
   assert.equal(calls[0].content[0].text, '睡过头了')
+})
+
+test('谷时连续发送：上一条仍在运行时，后续消息留在插件队列，空闲后自动逐条投递', async (t) => {
+  const calls = []
+  const running = new Set()
+  const f = fixture(t, EVENING, async (request) => {
+    calls.push(request)
+    running.add(request.sessionId)
+    return { accepted: true }
+  }, { isBusy: id => running.has(id) })
+  const gate = f.make()
+  t.after(() => gate.dispose())
+  gate.toggle('s1', true)
+  gate.enqueue({ sessionId: 's1', text: '第一条' })
+  gate.enqueue({ sessionId: 's1', text: '第二条' })
+  gate.enqueue({ sessionId: 's1', text: '第三条' })
+
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['第一条'])
+  assert.deepEqual(gate.state('s1').queue.map(item => item.text), ['第二条', '第三条'])
+  assert.equal(gate.state('s1').busy, true)
+  assert.deepEqual(readDisk(f.dir).queue.map(item => item.text), ['第二条', '第三条'])
+
+  // 第一条结束：不手动 pump，等宿主自己的轮询把第二条自动送进去。
+  running.delete('s1')
+  const deadline = Date.now() + 2500
+  while (calls.length < 2 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.deepEqual(calls.map(call => call.content[0].text), ['第一条', '第二条'])
+  assert.deepEqual(gate.state('s1').queue.map(item => item.text), ['第三条'])
+  assert.equal(gate.state('s1').busy, true)
+
+  running.delete('s1')
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['第一条', '第二条', '第三条'])
+  assert.equal(gate.state('s1').queue.length, 0)
+  assert.equal(new Set(calls.map(call => call.requestId)).size, 3)
+  assert.ok(calls.every(call => call.mode === 'queue'))
+})
+
+test('一个会话还在运行不会挡住其它会话；关闭开关后的多条也会按顺序等待上一条完成', async (t) => {
+  const calls = []
+  const running = new Set(['s1'])
+  const f = fixture(t, PEAK, async (request) => {
+    calls.push(request)
+    running.add(request.sessionId)
+    return { accepted: true }
+  }, { isBusy: id => running.has(id) })
+  const gate = f.make()
+  t.after(() => gate.dispose())
+  gate.toggle('s1', true)
+  gate.toggle('s2', true)
+  gate.enqueue({ sessionId: 's1', text: 's1 第一条' })
+  gate.enqueue({ sessionId: 's1', text: 's1 第二条' })
+  gate.enqueue({ sessionId: 's2', text: 's2 单独一条' })
+  f.clock.now = NOON
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['s2 单独一条'])
+  assert.equal(gate.state('s1').busy, true)
+  assert.deepEqual(gate.state('s1').queue.map(item => item.text), ['s1 第一条', 's1 第二条'])
+
+  running.delete('s1')
+  gate.toggle('s1', false)
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['s2 单独一条', 's1 第一条'])
+  assert.deepEqual(gate.state('s1').queue.map(item => item.text), ['s1 第二条'])
+  running.delete('s1')
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['s2 单独一条', 's1 第一条', 's1 第二条'])
+  assert.equal(gate.state('s1').queue.length, 0)
+})
+
+test('谷时启动的第一条跑到峰时才结束：后续消息顺延到下一个谷时', async (t) => {
+  const calls = []
+  const running = new Set()
+  const f = fixture(t, NOON, async (request) => {
+    calls.push(request)
+    running.add(request.sessionId)
+    return { accepted: true }
+  }, { isBusy: id => running.has(id) })
+  const gate = f.make()
+  t.after(() => gate.dispose())
+  gate.toggle('s1', true)
+  gate.enqueue({ sessionId: 's1', text: '午间第一条' })
+  gate.enqueue({ sessionId: 's1', text: '紧随其后' })
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['午间第一条'])
+
+  running.delete('s1')
+  f.clock.now = AFTERNOON_PEAK
+  await gate.pump()
+  assert.equal(calls.length, 1)
+  assert.equal(gate.state('s1').queue[0].dueAt, EVENING)
+  assert.equal(gate.state('s1').queue[0].status, 'pending')
+  f.clock.now = EVENING
+  await gate.pump()
+  assert.deepEqual(calls.map(call => call.content[0].text), ['午间第一条', '紧随其后'])
+  assert.equal(gate.state('s1').queue.length, 0)
+})
+
+test('读取运行状态失败时宁可等待也不抢跑，恢复后再继续', async (t) => {
+  const calls = []
+  let broken = true
+  const f = fixture(t, EVENING, async (request) => { calls.push(request); return { accepted: true } }, {
+    isBusy: () => { if (broken) throw new Error('registry offline'); return false },
+  })
+  const gate = f.make()
+  t.after(() => gate.dispose())
+  gate.toggle('s1', true)
+  gate.enqueue({ sessionId: 's1', text: '先别抢跑' })
+  await gate.pump()
+  assert.equal(calls.length, 0)
+  assert.equal(gate.state('s1').queue.length, 1)
+  assert.equal(gate.state('s1').busy, true)
+  broken = false
+  await gate.pump()
+  assert.equal(calls.length, 1)
+  assert.equal(gate.state('s1').queue.length, 0)
 })
 
 test('定时器到谷时会自动投递（不手动 pump）', async (t) => {
@@ -279,7 +413,7 @@ test('API：健康检查、状态、开关、入队、取消、格式错误', as
     method: 'POST', headers, body: JSON.stringify(body),
   })
 
-  assert.deepEqual((await json('/health')).body, { ok: true, name: 'valley-gate', version: '0.1.0', timeZone: 'Asia/Shanghai' })
+  assert.deepEqual((await json('/health')).body, { ok: true, name: 'valley-gate', version: '0.2.0', timeZone: 'Asia/Shanghai' })
   // DSH 的 exact 路由把包含前缀的完整 URL 交给处理器。
   assert.equal((await json('/dsh-valley-gate/api/health')).status, 200)
   assert.equal((await json('/dsh-valley-gate/api/state?sessionId=s1')).body.ok, true)
